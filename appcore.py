@@ -374,7 +374,7 @@ class AppCore:
         self.cfg = config.load()
         library.ensure_root(self.cfg["library"])
         self._devices = []
-        self.mic_idx = None
+        self.mic = None         # the microphone a recording would start on
         self.system_on = False
         self._mute = {"mic": False, "system": False}
         self.monitor = None
@@ -398,6 +398,9 @@ class AppCore:
         self._tick_count = 0
         self._last_dark = None
         self._torn = False
+        self._asleep = False
+        self._watch = None            # thread that notices microphones come and go
+        self._watch_quit = threading.Event()
         self._deps_thread = None      # in-app download of ffmpeg / whisper / models
         self._deps_cancel = None
         self._deps_progress = None
@@ -429,26 +432,59 @@ class AppCore:
 
     # ---- devices ----
 
-    def _scan_devices(self):
-        self._devices = recorder.list_input_devices()
+    def _scan_devices(self, refresh=False):
+        self._devices = recorder.list_input_devices(refresh)
         self._resolve_selection()
         return self._devices
 
     def _resolve_selection(self):
-        idxs = [d["index"] for d in self._devices]
-        mic = self.cfg.get("mic_device")
-        self.mic_idx = mic if mic in idxs else recorder.default_mic_index()
+        # the picked microphone, or what stands in while it isn't connected
+        self.mic = recorder.pick_mic(self._devices, self.cfg.get("mic_device"))
         # computer audio comes from the platform backend (ScreenCaptureKit /
         # WASAPI loopback) — never from a loopback driver the user installed
         self.system_on = bool(self.cfg.get("system_capture")) and sysaudio.AVAILABLE
 
-    def _device_name(self, index):
-        if index is None:
-            return ""
+    @property
+    def mic_name(self):
+        return self.mic["name"] if self.mic else ""
+
+    def _mic_options(self):
+        """What the page's microphone menu offers: [{value, label}]. The value is
+        the device's key, or "" to follow the system default."""
+        default = next((d["name"] for d in self._devices if d.get("default")), "")
+        opts = [{"value": "", "label": "System default"
+                 + (f" — {default}" if default else "")}]
+        names = [d["name"] for d in self._devices]
         for d in self._devices:
-            if d["index"] == index:
-                return d["name"]
-        return f"device {index}"
+            api = d.get("api") if names.count(d["name"]) > 1 else ""
+            opts.append({"value": d["key"], "label": d["name"] + (f" · {api}" if api else "")})
+        want = self.cfg.get("mic_device")
+        if want and want not in [d["key"] for d in self._devices]:
+            # still their choice, just not here: AirPods in their case
+            opts.append({"value": want, "label": f"{want.split('|')[-1]} (not connected)"})
+        return opts
+
+    def _watch_devices(self):                    # its own thread
+        """Keep the menu true as microphones come and go. Off the UI thread: right
+        after waking, the audio system can take seconds to answer."""
+        last = self._devices
+        while not self._watch_quit.wait(1.0):
+            try:
+                devices = recorder.list_input_devices()
+            except Exception:
+                continue
+            if devices != last:
+                last = devices
+                self.host.on_main(self._devices_changed, devices)
+
+    def _devices_changed(self, devices):         # UI thread
+        self._devices = devices
+        self._resolve_selection()
+        self._push_devices()
+        self._push_state()
+
+    def _push_devices(self):
+        self._js("notulaDevices", self._mic_options(), self.cfg.get("mic_device") or "")
 
     # ---- lifecycle entry points, called by the host ----
 
@@ -458,7 +494,34 @@ class AppCore:
         self._push_init()
         self._push_meetings()
         self._push_state()
+        if recorder.LIVE_LIST and self._watch is None:
+            self._watch = threading.Thread(target=self._watch_devices, daemon=True)
+            self._watch.start()
         self._startup_permissions()
+
+    def on_sleep(self):
+        """The machine is about to sleep (lid closed). Close the devices now, while
+        they still work: a stream carried across sleep comes back dead or not at
+        all. The recording stays open, and the time asleep isn't part of it."""
+        if self._asleep:
+            return
+        self._asleep = True
+        for eng in (self.rec, self.monitor):
+            if eng is not None:
+                eng.suspend(wait=2.0)
+
+    def on_wake(self):
+        if not self._asleep:
+            return
+        self._asleep = False
+        for eng in (self.rec, self.monitor):
+            if eng is not None:
+                eng.resume()
+        if self.rec is not None and not self._stopping:
+            self._toast("Back from sleep — still paused" if self.rec.paused else
+                        "Back from sleep — recording again. The time asleep is left "
+                        "out.", "info")
+        self._push_state()
 
     def tick(self):
         """Heartbeat, ~10 Hz, on the UI thread."""
@@ -483,6 +546,8 @@ class AppCore:
             action = str(body["action"])
         except Exception:
             return
+        # someone is clicking, so we're awake, whether or not anyone said so
+        self.on_wake()
         try:
             self._handle(action, body)
         except Exception as e:
@@ -608,8 +673,8 @@ class AppCore:
             # (a key, and ffmpeg to prepare the upload). The page prices each
             # meeting from this before anything is sent.
             "cloud": self._cloud_summary(),
-            "inputs": self._devices,
-            "mic_selected": self.mic_idx,
+            "inputs": self._mic_options(),
+            "mic_selected": self.cfg.get("mic_device") or "",
             "system_capture": self.system_on,
             "system_available": sysaudio.AVAILABLE,
             "screen_ok": permissions.screen_recording_ok(),
@@ -635,12 +700,21 @@ class AppCore:
         paused = recording and self.rec.paused
         monitoring = self.monitor is not None
         elapsed = self.rec.elapsed if self.rec else 0.0
-        sources = self._device_name(self.mic_idx) + ("  +  computer audio" if self.system_on else "")
+        eng = self.rec if recording else self.monitor
+        mic = (eng.mic_name if eng is not None else "") or self.mic_name
+        sources = mic + ("  +  computer audio" if self.system_on else "")
+        missing = eng.without_audio() if eng is not None and not paused else []
+        if missing:
+            what = " and ".join({"mic": "microphone", "system": "computer audio"}
+                                .get(k, k) for k in missing)
+            sources = f"No {what} right now — reconnecting…"
         if recording:
             header = f"{'Paused' if paused else 'Recording'}  {fmt_elapsed(elapsed)}"
             rec_tag, rec_kind = ("Paused", "warn") if paused else ("Recording", "err")
             recmeta = ("Paused — this time is left out of the recording"
                        if paused else sources)
+            if missing:
+                rec_kind = "warn"
         elif monitoring:
             header = "Testing input…"
             rec_tag, rec_kind = "Testing", "info"
@@ -652,14 +726,14 @@ class AppCore:
         else:
             header = "Idle"
             rec_tag, rec_kind = "Idle", ""
-            recmeta = "Ready to record" if self.mic_idx is not None else "No microphone found"
+            recmeta = "Ready to record" if self.mic is not None else "No microphone found"
         self._js("notulaState", {
             "recording": recording,
             "paused": paused,
             "monitoring": monitoring,
             "elapsed": fmt_elapsed(elapsed),
-            "canRecord": (not recording and not monitoring and not self.tx_mid and self.mic_idx is not None),
-            "canTest": (not recording and not self.tx_mid and self.mic_idx is not None),
+            "canRecord": (not recording and not monitoring and not self.tx_mid and self.mic is not None),
+            "canTest": (not recording and not self.tx_mid and self.mic is not None),
             "txId": self.tx_mid,
             "recId": self.rec_mid if recording else None,
             "recName": self.rec_name if recording else None,
@@ -716,7 +790,7 @@ class AppCore:
         elif action == "delete":
             self._delete(str(body.get("id") or ""))
         elif action == "pickMic":
-            self._pick_mic(body.get("index"))
+            self._pick_mic(body.get("device"))
         elif action == "setSystemCapture":
             self._set_system_capture(bool(body.get("value")))
         elif action == "setMute":
@@ -755,7 +829,7 @@ class AppCore:
         elif action == "compressAudio":
             self._compress_audio()
         elif action == "refresh":
-            self._scan_devices()
+            self._scan_devices(refresh=True)
             self._push_init()
             self._push_meetings()
             self._toast("Refreshed")
@@ -795,7 +869,7 @@ class AppCore:
             return
         if self.monitor is not None:
             self._stop_monitor()
-        if self.mic_idx is None:
+        if self.mic is None:
             self._toast("No microphone available", "err")
             return
         self._ensure_mic(lambda: self._begin_recording(name))
@@ -807,9 +881,9 @@ class AppCore:
 
     def _begin_recording(self, name):
         root = self.cfg["library"]
-        mid = library.create_meeting(root, name, self._device_name(self.mic_idx))
+        mid = library.create_meeting(root, name, self.mic_name)
         folder = library.folder(root, mid)
-        specs = [{"kind": "mic", "index": self.mic_idx}]
+        specs = [{"kind": "mic", "device": self.cfg.get("mic_device")}]
         if self.system_on:
             if permissions.screen_recording_ok():
                 specs.append({"kind": "system", "system": True})
@@ -818,7 +892,7 @@ class AppCore:
                 self._toast(f"Grant {permissions.SCREEN_SETTINGS_PATH}, then record "
                             f"again to capture computer audio. Microphone only for "
                             f"now.", "warn")
-        engine = recorder.RecordingEngine(specs, folder)
+        engine = recorder.RecordingEngine(specs, folder, on_event=self._capture_event)
         for kind, muted in self._mute.items():
             engine.set_mute(kind, muted)
         try:
@@ -844,7 +918,7 @@ class AppCore:
 
     def _await_start(self, seq):
         rec = self.rec                       # snapshot: UI thread may clear self.rec
-        ok = rec.wait_until_started(6.0) if rec else False
+        ok = rec.wait_until_started() if rec else False
         self.host.on_main(self._on_started, seq, ok)
 
     def _on_started(self, seq, ok):
@@ -856,11 +930,17 @@ class AppCore:
             src = "mic + computer audio" if self.system_on else "microphone"
             self._toast(f"Recording {src}…", "ok")
         else:
-            mid = self.rec_mid
+            rec, mid = self.rec, self.rec_mid
+            self._stop_live()
             self.rec, self.rec_mid, self.rec_name = None, None, ""
+            # Forgetting the engine isn't enough: it goes on trying to open the
+            # microphone and the screen capture until it's told to stop.
+            threading.Thread(target=rec.stop_streams, daemon=True).start()
+            why = rec.failure
             library.update_meta(self.cfg["library"], mid, status=library.ERROR,
-                                warning="recording did not start")
-            self._toast(f"Recording didn't start — check microphone access in "
+                                warning="recording did not start" + (f": {why}" if why else ""))
+            self._toast("Recording didn't start" + (f" ({why})" if why else "")
+                        + f" — check the microphone, and its access in "
                         f"{permissions.MIC_SETTINGS_PATH}.", "err")
             self._push_meetings()
         self._push_state()
@@ -936,17 +1016,48 @@ class AppCore:
         if self.cfg.get("auto_transcribe"):
             self._transcribe(mid)
 
+    def _capture_event(self, src, what):          # a source's own thread
+        self.host.on_main(self._on_capture_event, src, what)
+
+    def _on_capture_event(self, src, what):
+        """Say what happened to a source, once, while it still matters."""
+        engines = [e for e in (self.rec, self.monitor) if e is not None]
+        if self._stopping or not any(src in e.sources for e in engines):
+            return
+        mic = src.kind == "mic"
+        if what == "lost":
+            self._toast("Microphone disconnected — looking for another. The recording "
+                        "is still running." if mic else
+                        "Computer audio stopped — reconnecting…", "warn")
+        elif what == "back":
+            self._toast(f"Microphone is now {src.device}" if mic
+                        else "Computer audio is back", "ok")
+        elif what == "gone":
+            self._toast(f"{'Microphone' if mic else 'Computer audio'} is off for this "
+                        f"recording: {src.error}", "warn")
+        self._push_state()
+
     def _finalize_dead_recorder(self):
-        """A capture stream ended on its own (device unplugged/seized). Salvage
-        whatever was written and settle the UI instead of wedging."""
+        """Every source has been without a device for minutes (see track.py).
+        Salvage what was written and settle the UI instead of recording nothing
+        for the rest of the day."""
+        self._stopping = True
         rec, mid = self.rec, self.rec_mid
         self._stop_live(mid)
+
+        def finish():                             # mixing can take a while
+            try:
+                final = rec.stop()
+                dur = (pipeline.probe_duration(pipeline.Path(final))
+                       if os.path.exists(final) else rec.elapsed)
+            except Exception:
+                dur = 0.0
+            self.host.on_main(self._dead_recorder_done, mid, dur)
+        threading.Thread(target=finish, daemon=True).start()
+
+    def _dead_recorder_done(self, mid, dur):
         self.rec, self.rec_mid, self.rec_name = None, None, ""
-        try:
-            final = rec.stop()
-            dur = pipeline.probe_duration(pipeline.Path(final)) if os.path.exists(final) else rec.elapsed
-        except Exception:
-            dur = 0.0
+        self._stopping = False
         saved = bool(dur and dur > 0.5)
         library.update_meta(self.cfg["library"], mid,
                             status=library.RECORDED if saved else library.ERROR,
@@ -1094,7 +1205,7 @@ class AppCore:
             return
         if self.rec is not None or self.tx_mid:
             return
-        if self.mic_idx is None:
+        if self.mic is None:
             self._toast("No microphone available", "err")
             return
         self._ensure_mic(self._begin_monitor)
@@ -1102,10 +1213,11 @@ class AppCore:
     def _begin_monitor(self):
         if self.monitor is not None or self.rec is not None:
             return
-        specs = [{"kind": "mic", "index": self.mic_idx}]
+        specs = [{"kind": "mic", "device": self.cfg.get("mic_device")}]
         if self.system_on and permissions.screen_recording_ok():
             specs.append({"kind": "system", "system": True})
-        eng = recorder.RecordingEngine(specs, self.cfg["library"], write=False)
+        eng = recorder.RecordingEngine(specs, self.cfg["library"], write=False,
+                                       on_event=self._capture_event)
         for kind, muted in self._mute.items():
             eng.set_mute(kind, muted)
         try:
@@ -1120,10 +1232,8 @@ class AppCore:
     def _stop_monitor(self):
         m, self.monitor = self.monitor, None
         if m is not None:
-            try:
-                m.stop_streams()
-            except Exception:
-                pass
+            # off the UI thread: a device that has just gone can be slow to close
+            threading.Thread(target=m.stop_streams, daemon=True).start()
         self._push_state()
 
     # ---- import a pre-recorded file ----
@@ -1571,13 +1681,14 @@ class AppCore:
 
     # ---- settings ----
 
-    def _pick_mic(self, index):
-        try:
-            self.cfg["mic_device"] = int(index)
-        except (TypeError, ValueError):
-            self.cfg["mic_device"] = None
+    def _pick_mic(self, key):
+        self.cfg["mic_device"] = key if isinstance(key, str) and key else None
         self._resolve_selection()
         config.save(self.cfg)
+        for eng in (self.rec, self.monitor):      # a running one moves over to it
+            if eng is not None:
+                eng.choose_mic(self.cfg["mic_device"])
+        self._push_devices()
 
     def _set_system_capture(self, on):
         self.cfg["system_capture"] = bool(on)
@@ -1841,6 +1952,7 @@ class AppCore:
         if self._torn:
             return
         self._torn = True
+        self._watch_quit.set()
         lt, self.live = self.live, None      # don't orphan whisper-server on quit
         if lt is not None:
             try:
@@ -1854,7 +1966,7 @@ class AppCore:
                 pass
         if self._deps_cancel is not None:
             self._deps_cancel.set()      # a half-done download resumes next launch
-        if self.rec is not None and self.rec.running:
+        if self.rec is not None:        # running or not, it may hold a device open
             try:
                 self.rec.stop()     # finalize the WAV so a recording isn't lost on quit
             except Exception:

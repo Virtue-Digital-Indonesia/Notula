@@ -31,7 +31,7 @@ def _default_library() -> str:
 
 DEFAULTS = {
     "library": _default_library(),   # where meeting folders are created
-    "mic_device": None,              # PortAudio index of the microphone (None = default)
+    "mic_device": None,              # the microphone's key (None = follow the system default)
     "system_capture": True,          # capture computer audio via ScreenCaptureKit
     "lang": "id",                    # whisper language code
     "model": "large-v3",             # ggml-<model>.bin under the whisper-cpp models dir
@@ -93,13 +93,12 @@ def _sanitize(cfg: dict) -> dict:
     if mn and mx and mn > mx:
         cfg["min_speakers"], cfg["max_speakers"] = mx, mn
 
-    # mic_device is None (system default) or a non-negative PortAudio index
+    # mic_device is None (system default) or a device key (see recorder._with_keys).
+    # Up to 2.0.0-beta5 it was a position in PortAudio's list, which meant another
+    # microphone every time one was connected. There's no telling which one an old
+    # number stood for, so it becomes the default rather than a guess.
     v = cfg.get("mic_device")
-    if v is not None:
-        try:
-            cfg["mic_device"] = max(0, int(v))
-        except (TypeError, ValueError):
-            cfg["mic_device"] = None
+    cfg["mic_device"] = v[:300] if isinstance(v, str) and v.strip() else None
 
     for k in ("library", "lang", "model", "hf_token", "live_model",
               "cloud_model", "openai_api_key"):

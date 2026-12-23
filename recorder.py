@@ -17,19 +17,21 @@ A microphone doesn't always give us the 16 kHz mono we want: CoreAudio will
 resample to anything, but WASAPI shared mode is pinned to whatever the endpoint
 is configured for. So a source that can't be opened at 16 kHz is opened at its
 own rate and converted on the way in (see dsp.py).
+
+Nor does it stay put. Devices come and go during a meeting, and a source follows
+them: see track.py for how a recording survives that, and `Source` below for how
+the next microphone is chosen.
 """
 
 from __future__ import annotations
 
 import os
-import queue
 import shutil
 import subprocess
 import threading
-import wave
+import time
 
-import numpy as np
-
+import coreaudio_mac
 import dsp
 import osutil
 import toolpaths
@@ -40,7 +42,7 @@ osutil.ensure_portaudio()
 
 import sounddevice as sd            # noqa: E402  (see above)
 
-SR = 16000
+from track import SR, Timeline, Track    # noqa: E402
 BLOCK = 1024
 FFMPEG = toolpaths.FFMPEG
 
@@ -50,6 +52,8 @@ FFMPEG = toolpaths.FFMPEG
 _LOOPBACK_HINTS = ("blackhole", "loopback", "aggregate", "soundflower",
                    "vb-cable", "vb cable", "ishowu", "multi-output", "existential",
                    "ladiocast", "groundcontrol",
+                   # what meeting apps install to share sound; no one speaks into it
+                   "microsoft teams audio", "zoomaudio",
                    # Windows
                    "stereo mix", "what u hear", "wave out", "voicemeeter",
                    "cable output", "virtual audio")
@@ -62,122 +66,186 @@ def _is_loopback(name: str) -> bool:
     return any(h in n for h in _LOOPBACK_HINTS)
 
 
-def list_input_devices() -> list[dict]:
-    """Every input-capable device: [{index, name, channels, loopback}]."""
-    out = []
+def _with_keys(devices: list[dict]) -> list[dict]:
+    """Give each device a `key` that still means the same device tomorrow.
+
+    PortAudio's index doesn't: it is a position in a list that shifts whenever
+    something is plugged in, so a saved "0" was the AirPods one day and an iPhone
+    the next. The name does. Windows lists one microphone once per audio API, so
+    there the API is part of it; two identical microphones get a "#2".
+    """
+    seen: dict[str, int] = {}
+    for d in devices:
+        api = d.get("api") or ""
+        key = d["name"] if api in ("", "Core Audio") else f"{api}|{d['name']}"
+        seen[key] = seen.get(key, 0) + 1
+        d["key"] = key if seen[key] == 1 else f"{key}#{seen[key]}"
+        d["loopback"] = _is_loopback(d["name"])
+    return devices
+
+
+def _portaudio_inputs() -> list[dict]:
+    """Input devices as PortAudio knows them, i.e. as of the last rescan()."""
     try:
-        devices = sd.query_devices()
+        devices = list(sd.query_devices())
+        apis = [a["name"] for a in sd.query_hostapis()]
+        default = sd.default.device[0]
     except Exception:
-        return out
-    for i, d in enumerate(devices):
-        if d.get("max_input_channels", 0) > 0:
-            out.append({
-                "index": i,
-                "name": d["name"],
-                "channels": d["max_input_channels"],
-                "loopback": _is_loopback(d["name"]),
-            })
-    return out
+        return []
+    return _with_keys([
+        {"index": i, "name": d["name"], "channels": d["max_input_channels"],
+         "api": apis[d["hostapi"]] if d.get("hostapi", -1) < len(apis) else "",
+         "default": i == default}
+        for i, d in enumerate(devices) if d.get("max_input_channels", 0) > 0])
 
 
-def default_mic_index():
+def list_input_devices(refresh: bool = False) -> list[dict]:
+    """Every input-capable device: [{key, name, channels, default, loopback}].
+
+    Current as of now on macOS. Elsewhere it's PortAudio's own list, which only
+    `refresh` brings up to date (and only while nothing is recording)."""
+    live = coreaudio_mac.inputs()
+    if live is not None:
+        return _with_keys(live)
+    if refresh:
+        with _portaudio():
+            _rescan()
+    return _portaudio_inputs()
+
+
+# True when list_input_devices() notices changes by itself, so it can be polled
+LIVE_LIST = coreaudio_mac.AVAILABLE
+
+
+def mic_choices(devices: list[dict], want: str | None) -> list[dict]:
+    """The microphones worth trying, best first: the one the user picked, the
+    system default, then anything else that is really a microphone (the computer's
+    own before a phone's, which has to be woken over the air to answer)."""
+    def rank(d):
+        return (d["key"] != want if want else 0, not d.get("default"),
+                "iphone" in d["name"].lower() or "ipad" in d["name"].lower())
+    return sorted((d for d in devices
+                   if not d["loopback"] or d.get("default") or d["key"] == want),
+                  key=rank)
+
+
+def pick_mic(devices: list[dict], want: str | None) -> dict | None:
+    return next(iter(mic_choices(devices, want)), None)
+
+
+# ---- PortAudio's global state --------------------------------------------------
+#
+# Its device list belongs to the whole process and can only be renewed by shutting
+# PortAudio down, which closes every stream there is. So everything that touches
+# it goes through one lock, and it is renewed only while no stream is open.
+
+_pa_lock = threading.Lock()
+_pa_open = 0            # streams open right now
+_pa_stuck = False       # a stream refused to close; shutting down would hang on it
+
+
+class _portaudio:
+    """The lock, but not forever: if the audio system hangs in one call, the next
+    recording should fail with a message instead of hanging too."""
+
+    def __enter__(self):
+        if not _pa_lock.acquire(timeout=10):
+            raise RuntimeError("the audio system isn't responding — quit Notula "
+                               "and open it again")
+
+    def __exit__(self, *exc):
+        _pa_lock.release()
+
+
+def _rescan() -> None:
+    """Make PortAudio look at the hardware again. Call with the lock held."""
+    if _pa_open or _pa_stuck:
+        return
     try:
-        idx = sd.default.device[0]
-        if idx is not None and idx >= 0:
-            return int(idx)
-    except Exception:
-        pass
-    devs = [d for d in list_input_devices() if not d["loopback"]]
-    return devs[0]["index"] if devs else None
+        sd._terminate()
+    finally:
+        sd._initialize()
 
 
-def detect_loopback_index():
-    for d in list_input_devices():
-        if d["loopback"]:
-            return d["index"]
-    return None
+# ---- the microphone --------------------------------------------------------------
 
+class Source(Track):
+    """The microphone track, on whichever microphone is best right now.
 
-_rms_to_level = dsp.rms_to_level
+    `want` is the key of the device the user picked, or None to follow the system
+    default. If it isn't there the default stands in, and when it comes back — the
+    AirPods are out of their case again — the track moves back to it.
+    """
 
+    CHECK_S = 1.0           # how often to look for a better device
+    SETTLE_S = 1.0          # it has to stay the better one this long (Bluetooth
+                            # devices come and go a few times while connecting)
+    AVOID_S = (10.0, 20.0, 40.0, 60.0)     # leave a device that failed alone for
 
-# ---- one capture source ------------------------------------------------------
-
-class Source:
-    def __init__(self, kind: str, device_index: int, wav_path: str, write: bool = True):
+    def __init__(self, kind: str, want: str | None, wav_path: str, write: bool = True):
+        super().__init__(wav_path, write)
         self.kind = kind
-        self.device_index = int(device_index)
-        self.wav_path = wav_path
-        self.muted = False
-        self.paused = False     # dropped at the callback — never reaches the WAV
-        self.level = 0.0        # smoothed 0..1 for the meter
-        self.frames = 0         # samples seen (drives elapsed)
-        self._write = write     # False = monitor only (levels, no file)
-        self.tap = None         # optional fn(kind, block) — feeds live transcription
-        self._q: queue.Queue = queue.Queue(maxsize=64)
+        self.want = want
         self._stream = None
-        self._writer = None
-        self._wav = None
-        self._run = False
         self._convert = None    # set when the device can't give us 16 kHz mono
-        self._stoplock = threading.Lock()
-        self.error = None
+        self._current = None    # the device in use
+        self._tried = None      # its key, kept after it's closed
+        self._avoid: dict[str, tuple[float, int]] = {}      # key -> (until, times)
+        self._checked = 0.0
+        self._better = None     # (key, since) of a device we may move to
 
-    # audio-thread callback: keep it light — meter + hand frames to the writer
-    def _callback(self, indata, n, t, status):
-        # the None case is the common one (a device opened at 16 kHz mono) and
-        # costs nothing; otherwise this downmixes and resamples in place
-        mono = self._convert(indata) if self._convert is not None else indata[:, 0]
-        if not len(mono):
-            return          # the resampler is still accumulating a whole output
-        rms = float(np.sqrt(np.mean(mono * mono)))
-        lvl = _rms_to_level(rms)
-        # fast attack, slow release — reads like a VU meter
-        self.level = lvl if lvl > self.level else self.level * 0.82 + lvl * 0.18
-        # Paused: keep metering (the device is still open, and seeing the meter
-        # move tells you it's alive) but drop the audio. Unlike Mute — which
-        # writes silence and keeps the timeline — paused time is simply absent
-        # from the recording, so `frames`/elapsed freeze with it.
-        if self.paused:
-            return
-        block = np.zeros_like(mono) if self.muted else mono
-        try:
-            self._q.put_nowait(block.copy())
-        except queue.Full:
-            pass    # drop a block rather than stall the audio thread
+    def choose(self, want: str | None) -> None:
+        """The user picked another microphone; a running recording moves to it."""
+        self.want = want
+        self._avoid.clear()
 
-    def _write_loop(self):
-        while self._run or not self._q.empty():
-            try:
-                block = self._q.get(timeout=0.2)
-            except queue.Empty:
-                continue
-            if self._wav is not None:
-                pcm = np.clip(block * 32767.0, -32768, 32767).astype("<i2")
-                self._wav.writeframes(pcm.tobytes())
-            self.frames += len(block)
-            # Live transcription taps here, on the writer thread, deliberately —
-            # never on the audio callback, where a slow consumer would cost frames.
-            # Paused blocks never arrive (dropped upstream) and muted ones arrive
-            # as silence, so the live tier inherits both semantics for free.
-            tap = self.tap
-            if tap is not None:
+    def _shun(self, key: str, now: float) -> None:
+        times = self._avoid.get(key, (0.0, 0))[1]
+        wait = self.AVOID_S[min(times, len(self.AVOID_S) - 1)]
+        self._avoid[key] = (now + wait, times + 1)
+
+    def _shunned(self, key: str, now: float) -> bool:
+        return self._avoid.get(key, (0.0, 0))[0] > now
+
+    # ---- the connection (keeper thread; see track.py) ----
+
+    def _connect(self, token) -> None:
+        global _pa_open
+        with _portaudio():
+            _rescan()
+            now = self.timeline.clock()
+            # a device that just failed goes to the back of the queue, not out of
+            # it: it may be the only one there is
+            choices = sorted(mic_choices(_portaudio_inputs(), self.want),
+                             key=lambda d: self._shunned(d["key"], now))
+            if not choices:
+                raise RuntimeError("no microphone found")
+            first = None
+            for dev in choices:
                 try:
-                    tap(self.kind, block)
-                except Exception:
-                    pass
+                    self._stream = self._open_stream(dev["index"], token)
+                except Exception as e:
+                    first = first or e      # the one for the device they wanted
+                    self._shun(dev["key"], now)
+                    continue
+                _pa_open += 1
+                self._current, self._better = dev, None
+                self._tried = dev["key"]
+                self.device = dev["name"]
+                return
+            raise first
 
-    def _open_stream(self):
+    def _open_stream(self, index: int, token):
         """Open the device, preferring 16 kHz mono and falling back if refused.
 
         PortAudio over CoreAudio converts to whatever you ask for, so on macOS
         the first attempt always wins and nothing else here ever runs. WASAPI
         shared mode does not: it hands over the endpoint's own format or fails,
-        and some endpoints won't do mono either. Each fallback records what it
-        actually got, so the callback knows what to convert from.
+        and some endpoints won't do mono either. Each stream's callback carries
+        the converter for what that attempt asked for.
         """
         try:
-            info = sd.query_devices(self.device_index)
+            info = sd.query_devices(index)
         except Exception:
             info = {}
         dev_sr = int(info.get("default_samplerate") or 0) or 48000
@@ -191,14 +259,20 @@ class Source:
 
         last = None
         for rate, ch in attempts:
+            convert = dsp.make_converter(rate, ch, SR)
+
+            # None is the common case (a device opened at 16 kHz mono) and costs
+            # nothing; otherwise this downmixes and resamples each block
+            def callback(indata, n, t, status, convert=convert):
+                self._deliver(indata[:, 0] if convert is None else convert(indata),
+                              token)
+
             stream = None
             try:
-                stream = sd.InputStream(
-                    device=self.device_index, samplerate=rate, channels=ch,
-                    dtype="float32", blocksize=BLOCK, callback=self._callback)
-                # build the converter before starting: the first callback can
-                # arrive the instant the stream does
-                self._convert = dsp.make_converter(rate, ch, SR)
+                stream = sd.InputStream(device=index, samplerate=rate, channels=ch,
+                                        dtype="float32", blocksize=BLOCK,
+                                        callback=callback)
+                self._convert = convert
                 stream.start()
                 return stream
             except Exception as e:
@@ -211,66 +285,86 @@ class Source:
                     pass
         raise last if last is not None else RuntimeError("could not open input device")
 
-    def start(self):
-        if self._write:
-            self._wav = wave.open(self.wav_path, "wb")
-            self._wav.setnchannels(1)
-            self._wav.setsampwidth(2)
-            self._wav.setframerate(SR)
-        self._run = True
-        self._writer = threading.Thread(target=self._write_loop, daemon=True)
-        self._writer.start()
-        self._stream = self._open_stream()
+    def _disconnect(self) -> None:
+        global _pa_open, _pa_stuck
+        stream, self._stream = self._stream, None
+        convert, self._convert = self._convert, None
+        self._current = None
+        if stream is None:
+            return
 
-    @property
-    def active(self) -> bool:
-        try:
-            return self._stream is not None and self._stream.active
-        except Exception:
-            return False
-
-    def stop(self):
-        # Take the stream out of the object before closing it. Two threads can
-        # reach here at once — a recording being finalized on a worker while the
-        # window closing calls teardown — and closing an already-closed PortAudio
-        # stream is a native crash, not a catchable exception.
-        with self._stoplock:
-            stream, self._stream = self._stream, None
-        try:
-            if stream is not None:
-                stream.stop()
-                stream.close()
-        except Exception as e:
-            self.error = str(e)
-        # Drain the resampler's tail before the writer is told to finish, so the
-        # track is exactly as long as the capture was. Queued first: the writer
-        # exits as soon as it sees a stopped run flag and an empty queue.
-        if self._convert is not None:
+        def close():
             try:
-                tail = self._convert.flush()
-                if len(tail):
-                    self._q.put_nowait(tail)
-            except Exception:
-                pass
-        self._run = False
-        if self._writer is not None:
-            self._writer.join(timeout=3)
+                stream.stop()
+            except Exception as e:
+                self.error = str(e)
+            try:
+                stream.close()
+            except Exception as e:
+                self.error = str(e)
+
+        with _portaudio():
+            # On a thread of its own: closing goes through the driver of a device
+            # that may have just disappeared, and nothing promises it returns.
+            t = threading.Thread(target=close, daemon=True)
+            t.start()
+            t.join(timeout=4)
+            if t.is_alive():
+                _pa_stuck = True
+            else:
+                _pa_open -= 1
+        # the resampler still holds the last few samples; the track should be as
+        # long as the capture was
+        if convert is not None:
+            self._deliver(convert.flush(), self._token)
+
+    def _link_dead(self) -> bool:
         try:
-            if self._wav is not None:
-                self._wav.close()
+            return self._stream is not None and not self._stream.active
         except Exception:
-            pass
+            return True
+
+    def _failed(self, now: float) -> None:
+        if self._tried:
+            self._shun(self._tried, now)
+
+    def _reroute(self, now: float) -> str | None:
+        """Is there a better microphone than the one that's working?"""
+        cur = self._current
+        if cur is None or now - self._checked < self.CHECK_S:
+            return None
+        self._checked = now
+        if LIVE_LIST:
+            devices = list_input_devices()
+        elif self.want and self.want != cur["key"]:
+            devices = _portaudio_inputs()       # as of when this stream opened
+        else:
+            return None
+        best = pick_mic([d for d in devices if not self._shunned(d["key"], now)
+                         or d["key"] == cur["key"]], self.want)
+        if best is None or best["key"] == cur["key"]:
+            self._better = None
+            return None
+        if self._better is None or self._better[0] != best["key"]:
+            self._better = (best["key"], now)
+            return None
+        return ("a better microphone is available"
+                if now - self._better[1] >= self.SETTLE_S else None)
 
 
 # ---- the recording engine (one or more sources) ------------------------------
 
 class RecordingEngine:
-    def __init__(self, specs: list[dict], folder: str, write: bool = True):
+    def __init__(self, specs: list[dict], folder: str, write: bool = True,
+                 on_event=None):
         """specs: a list of sources, order preserved. Each is either
-        {'kind':'mic','index':int} (a PortAudio device) or
-        {'kind':'system','system':True} (computer audio via the platform backend).
-        write=False is monitor mode: live levels only, nothing written to disk."""
+        {'kind':'mic','device':key} (a device key, or None for the system default)
+        or {'kind':'system','system':True} (computer audio via the platform backend).
+        write=False is monitor mode: live levels only, nothing written to disk.
+        on_event(source, what) is called from a worker thread when a source loses
+        its device ("lost"), has one again ("back") or won't ("gone")."""
         self.folder = folder
+        self.timeline = Timeline()      # one for all sources: it keeps them in step
         self.sources = []
         for s in specs:
             wav = os.path.join(folder, f"src_{s['kind']}.wav")
@@ -278,11 +372,23 @@ class RecordingEngine:
                 import sysaudio
                 self.sources.append(sysaudio.SystemAudioSource(wav, write=write))
             else:
-                self.sources.append(Source(s["kind"], s["index"], wav, write=write))
+                self.sources.append(Source(s["kind"], s.get("device"), wav, write=write))
+        for src in self._tracks():
+            src.timeline = self.timeline
+            src.on_event = on_event
         self._started = False
+        self._stoplock = threading.Lock()
+        self._final = None
         self.error = None
 
+    def _tracks(self) -> list[Track]:
+        """The sources that look after their own connection. The WASAPI loopback
+        source doesn't: it fills its own gaps and isn't reconnected."""
+        return [s for s in self.sources if isinstance(s, Track)]
+
     def start(self):
+        """Start every source. Devices open in the background: use
+        wait_until_started() to learn whether audio is flowing."""
         try:
             for src in self.sources:
                 src.start()
@@ -292,20 +398,56 @@ class RecordingEngine:
             self.stop_streams()
             raise
 
-    def wait_until_started(self, timeout: float = 6.0) -> bool:
-        import time
-        end = time.time() + timeout
-        while time.time() < end:
-            if any(src.frames > 0 for src in self.sources):
-                return True
+    def _heard(self) -> bool:
+        return any(getattr(src, "heard", False) or src.frames > 0
+                   for src in self.sources)
+
+    def wait_until_started(self, timeout: float = 12.0) -> bool:
+        """True once any source delivers audio. The default leaves time for a
+        microphone that never answers, and then for the next one to be tried."""
+        end = time.monotonic() + timeout
+        while time.monotonic() < end and not self._heard():
             time.sleep(0.05)
-        return any(src.frames > 0 for src in self.sources)
+        return self._heard()
+
+    @property
+    def failure(self) -> str:
+        """What went wrong, from the first source that has something to say."""
+        return next((str(s.error) for s in self.sources if s.error), "")
+
+    @property
+    def mic_name(self) -> str:
+        return next((s.device for s in self._tracks() if s.kind == "mic"), "")
+
+    def without_audio(self) -> list[str]:
+        """Kinds of the sources that have had no device for a noticeable while."""
+        return [s.kind for s in self._tracks() if s.down_for > 1.0]
+
+    def choose_mic(self, want: str | None) -> None:
+        for src in self.sources:
+            if isinstance(src, Source):
+                src.choose(want)
+
+    def suspend(self, wait: float = 0.0) -> None:
+        """The machine is going to sleep: close every device, stop the clock."""
+        self.timeline.hold("sleep")
+        for src in self._tracks():
+            src.hold()
+        end = time.monotonic() + wait
+        for src in self._tracks():
+            src.wait_idle(max(0.0, end - time.monotonic()))
+
+    def resume(self) -> None:
+        self.timeline.release("sleep")
+        for src in self._tracks():
+            src.release()
 
     @property
     def running(self) -> bool:
-        # Alive as long as ANY source is still capturing. A secondary source
-        # dying (e.g. computer audio without Screen Recording permission) must
-        # not tear down the whole recording; only all sources ending does.
+        # Alive as long as ANY source is, and a source that lost its device is
+        # still alive while it looks for another (see Track.active). Computer
+        # audio without Screen Recording permission, or a microphone nobody plugs
+        # back in, must not tear down the whole recording; only all of them does.
         if not self._started:
             return False
         return any(src.active for src in self.sources) if self.sources else False
@@ -340,8 +482,12 @@ class RecordingEngine:
         pause that can't resume is worse than one that keeps the device warm.
         """
         paused = bool(paused)
+        if not paused:
+            self.timeline.release("pause")
         for src in self.sources:
             src.paused = paused
+        if paused:
+            self.timeline.hold("pause")
 
     def relocate(self, new_folder: str) -> None:
         """Point the engine at a folder that was renamed underneath it.
@@ -368,6 +514,8 @@ class RecordingEngine:
         return None
 
     def stop_streams(self):
+        for src in self._tracks():
+            src.begin_stop()        # all at once, so the waits below overlap
         for src in self.sources:
             src.stop()
         self._started = False
@@ -375,7 +523,17 @@ class RecordingEngine:
     def stop(self) -> str:
         """Stop capture and produce the final mono 16 kHz recording: audio.flac,
         or audio.wav when ffmpeg can't run. Returns its path. The per-source
-        WAVs stay; pipeline.compress_wav can shrink them afterwards."""
+        WAVs stay; pipeline.compress_wav can shrink them afterwards.
+
+        Quitting while a recording is being finished gets here a second time. That
+        caller waits and gets the same file: two mixdowns would write over each
+        other."""
+        with self._stoplock:
+            if self._final is None:
+                self._final = self._finish()
+            return self._final
+
+    def _finish(self) -> str:
         self.stop_streams()
         final = os.path.join(self.folder, "audio.flac")
         # only mix sources that actually captured something

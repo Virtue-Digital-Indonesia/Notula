@@ -409,7 +409,7 @@ a{color:var(--link);}
           <span class="srcname"><span class="live"></span>Microphone</span>
           <button class="mutebtn" id="mute_mic" onclick="toggleMute('mic')">Mute</button>
         </div>
-        <select class="srcdev" id="mic_dev" onchange="post('pickMic',{index:this.value})"></select>
+        <select class="srcdev" id="mic_dev" onchange="post('pickMic',{device:this.value})"></select>
         <div class="vis">
           <canvas id="wave_mic" class="wave"></canvas>
           <div class="vu"><div id="vu_mic" class="vufill"></div></div>
@@ -949,8 +949,7 @@ window.notulaInit = function(c){
   setTag($('oa_tag'), s.openai_ok?'set':(s.hf_ok?'optional':'not set'), s.openai_ok?'ok':(s.hf_ok?'':'warn'));
   updateCloudNote();
 
-  var inputs = c.inputs||[];
-  fillSelect('mic_dev', inputs.map(function(d){ return {value:String(d.index), label:'['+d.index+'] '+d.name}; }), String(c.mic_selected));
+  notulaDevices(c.inputs||[], c.mic_selected||'');
 
   window.SYS_AVAILABLE = !!c.system_available;
   window.SCREEN_OK = !!c.screen_ok;
@@ -1060,6 +1059,10 @@ function fillSelect(id, opts, sel){
     opts.forEach(function(o){ var el=document.createElement('option'); el.value=o.value; el.textContent=o.label; s.appendChild(el); }); }
   if(sel!==undefined && sel!==null){ for(var i=0;i<s.options.length;i++){ if(s.options[i].value===String(sel)){ s.selectedIndex=i; break; } } }
 }
+
+/* the microphones on offer. Pushed on its own whenever one comes or goes, because
+   notulaInit would also reset whatever is being typed in the settings */
+window.notulaDevices = function(inputs, selected){ fillSelect('mic_dev', inputs, selected); };
 
 window.notulaState = function(st){
   STATE = st;

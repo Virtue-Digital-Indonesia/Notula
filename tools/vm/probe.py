@@ -12,8 +12,8 @@ try:
     import recorder
     print("recorder       = OK (sounddevice imported)")
     for d in recorder.list_input_devices():
-        print(f"   [{d['index']}] {d['name'][:44]:44} ch={d['channels']} loopback={d['loopback']}")
-    print("default mic    =", recorder.default_mic_index())
+        print(f"   {d['key'][:60]:60} ch={d['channels']} loopback={d['loopback']}")
+    print("default mic    =", (recorder.pick_mic(recorder.list_input_devices(), None) or {}).get("key"))
 except Exception as e:
     print("recorder       = FAILED:", type(e).__name__, e)
 

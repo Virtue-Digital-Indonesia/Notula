@@ -14,7 +14,7 @@ Deliberately importable on its own: setup.py and the build scripts read it
 without dragging in numpy, sounddevice or pyobjc.
 """
 
-VERSION = "2.0.0-beta5"
+VERSION = "2.0.0-beta6"
 VERSION_SHORT = "2.0.0"     # numeric only, for Info.plist
 
 # 2.0 because this is the release that made Notula cross-platform: a second
@@ -41,6 +41,12 @@ VERSION_SHORT = "2.0.0"     # numeric only, for Info.plist
 # size of WAV; ⚙ → Recordings → Compress converts older WAVs, checking every
 # sample before deleting one. A library compressed by hand (m4a, mp3…) is read
 # too, where beta4 lost the Transcribe button on anything that wasn't audio.wav.
+#
+# beta6: a recording outlives its devices. AirPods that reconnect are found and
+# used without a relaunch, a microphone that drops out is replaced within a second
+# or so, computer audio is restarted when its display goes away, and closing the
+# lid closes the devices and leaves the time asleep out. Before this, a dropped
+# microphone went unnoticed and the rest of the meeting was recorded without it.
 #
 # Still beta: the Windows half has not yet recorded a real meeting, and the
 # cloud engine has been exercised against a stub of the API, not the real one.

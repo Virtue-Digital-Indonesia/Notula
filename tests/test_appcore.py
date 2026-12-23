@@ -36,9 +36,11 @@ class NoDeviceEngine:
     """
     created = []
 
-    def __init__(self, specs, folder, write=True):
+    def __init__(self, specs, folder, write=True, on_event=None):
         self.specs, self.folder, self.write = specs, folder, write
         self.running, self.paused, self.elapsed = False, False, 0.0
+        self.sources, self.on_event = [], on_event
+        self.mic_name, self.failure, self.missing, self.log = "", "", [], []
         NoDeviceEngine.created.append(self)
 
     def start(self):
@@ -53,6 +55,19 @@ class NoDeviceEngine:
 
     def stop_streams(self):
         self.running = False
+        self.log.append("closed")
+
+    def without_audio(self):
+        return self.missing
+
+    def choose_mic(self, want):
+        self.log.append(("mic", want))
+
+    def suspend(self, wait=0.0):
+        self.log.append("suspend")
+
+    def resume(self):
+        self.log.append("resume")
 
     def levels(self):
         return {}
@@ -560,17 +575,10 @@ check("whisper's real error survives, not just our prefix",
 # On Windows os.replace can hit a sharing violation (an indexer or AV holding
 # meta.json). If that exception escaped, self.rec / self._stopping would stay set
 # and every later record/stop/pause would bail out early — forever.
-class FakeEngine:
-    running, paused, elapsed = True, False, 0.0
-
-    def levels(self):
-        return {}
-
-    def relocate(self, p):
-        self.relocated = p
-
-    def set_mute(self, *a):
-        pass
+class FakeEngine(NoDeviceEngine):
+    def __init__(self):
+        super().__init__([], TMP)
+        self.running = True
 
 
 core.cfg["auto_transcribe"] = False          # don't chain into a transcription
@@ -700,6 +708,104 @@ else:
     check("...and is saved", library.read_meta(root, stop_mid)["status"] == library.RECORDED
           and core.rec is None)
 
+# ---- devices that come and go ----------------------------------------------------
+import time as _time
+
+def dev(name, default=False, **k):
+    return dict({"key": name, "name": name, "channels": 1, "default": default,
+                 "loopback": False}, **k)
+
+def last(fn):
+    return [a for f, a in host.js_calls if f == fn][-1]
+
+def wait_for(cond, seconds=3.0):
+    end = _time.monotonic() + seconds
+    while _time.monotonic() < end and not cond():
+        _time.sleep(0.01)
+    return cond()
+
+MAC, PODS = dev("MacBook Pro Microphone", True), dev("AirPods Pro")
+core._watch_quit.set()                           # the test decides what's connected
+if core._watch is not None:
+    core._watch.join(3)
+core.rec, core.rec_mid, core._stopping, core.tx_mid = None, None, False, None
+core._devices_changed([MAC])
+opts, selected = last("notulaDevices")
+check("following the system default says which that is",
+      opts[0] == {"value": "", "label": "System default — MacBook Pro Microphone"} and selected == "", opts)
+n_init = fns(host).count("notulaInit")
+core._devices_changed([dev("AirPods Pro", True), dev("MacBook Pro Microphone")])
+opts, _ = last("notulaDevices")
+check("connecting AirPods updates the menu without a refresh",
+      [o["value"] for o in opts] == ["", "AirPods Pro", "MacBook Pro Microphone"], opts)
+check("...and leaves the settings being typed alone", fns(host).count("notulaInit") == n_init)
+check("...and the next recording uses them", core.mic_name == "AirPods Pro", core.mic_name)
+
+core.dispatch({"action": "pickMic", "device": "AirPods Pro"})
+check("a picked microphone is saved by name", config.load()["mic_device"] == "AirPods Pro")
+core._devices_changed([MAC])
+opts, selected = last("notulaDevices")
+check("a picked microphone that's away stays picked",
+      selected == "AirPods Pro" and opts[-1]["label"] == "AirPods Pro (not connected)", opts)
+check("...while the default stands in", core.mic_name == "MacBook Pro Microphone" and
+      last("notulaState")[0]["canRecord"], core.mic_name)
+check("a microphone number from an older version becomes the default",
+      config._sanitize(dict(config.DEFAULTS, mic_device=0))["mic_device"] is None)
+
+core.dispatch({"action": "startRecording", "name": "Moving about"})
+eng = core.rec
+check("a recording asks for the microphone by name",
+      eng.specs[0] == {"kind": "mic", "device": "AirPods Pro"}, eng.specs)
+core.dispatch({"action": "pickMic", "device": ""})
+check("picking another microphone moves the running recording", ("mic", None) in eng.log, eng.log)
+eng.mic_name = "AirPods Pro"
+core._push_state()
+check("the page names the microphone really in use", last("notulaState")[0]["recmeta"].startswith("AirPods Pro"))
+eng.missing = ["mic"]
+core._push_state()
+st = last("notulaState")[0]
+check("a lost microphone shows while it lasts",
+      st["recording"] and "No microphone right now" in st["recmeta"] and st["recTagKind"] == "warn", st["recmeta"])
+eng.missing = []
+
+class Src:
+    def __init__(self, kind, device="", error=None):
+        self.kind, self.device, self.error = kind, device, error
+mic = Src("mic", "MacBook Pro Microphone")
+eng.sources = [mic]
+core._capture_event(mic, "back")
+check("a change of microphone is announced", host.toasts[-1] == "Microphone is now MacBook Pro Microphone", host.toasts[-1])
+n = len(host.toasts)
+core._capture_event(Src("mic"), "lost")
+check("news from a recording that's over isn't", len(host.toasts) == n)
+
+core.on_sleep(); core.on_sleep()
+check("sleep closes the devices, once", eng.log.count("suspend") == 1, eng.log)
+core.on_wake(); core.on_wake()
+check("waking opens them again, once", eng.log.count("resume") == 1 and core.rec is eng, eng.log)
+check("...and says the time asleep isn't in the recording", "asleep is left out" in host.toasts[-1], host.toasts[-1])
+core.on_sleep()
+core.dispatch({"action": "setMute", "kind": "mic", "muted": False})
+check("a click counts as awake even if the wake-up call never came", eng.log.count("resume") == 2)
+
+# a recording that never starts must let go of the devices, or macOS goes on
+# showing the microphone and the screen as in use until the app quits
+eng.failure, mid = "Internal PortAudio error", core.rec_mid
+core._on_started(core.rec_seq, False)
+check("a recording that didn't start closes its devices", wait_for(lambda: "closed" in eng.log), eng.log)
+check("...says why", "Internal PortAudio error" in host.toasts[-1], host.toasts[-1])
+check("...and leaves the app ready for another try", core.rec is None and
+      library.read_meta(core.cfg["library"], mid)["status"] == library.ERROR)
+
+core.dispatch({"action": "startRecording", "name": "Dies"})
+eng, mid = core.rec, core.rec_mid
+eng.running = False
+core.tick_count = 0
+for _ in range(5):
+    core.tick()
+check("a recording whose every source is gone is finished", wait_for(lambda: core.rec is None and not core._stopping))
+check("...once, and the app is ready again", library.read_meta(core.cfg["library"], mid)["status"] != library.RECORDING)
+
 # ---- tick + teardown ------------------------------------------------------------
 before = len(host.js_calls)
 for _ in range(5):
@@ -711,6 +817,7 @@ core.teardown()
 core.teardown()                                  # idempotent
 check("quitting cancels a cloud run", tx_cancel is not None and tx_cancel.is_set())
 check("teardown is idempotent", core._torn is True)
+check("quitting closes a recorder even if it isn't running", True if core.rec is None else not core.rec.running)
 
 print()
 print("FAILED:", fail if fail else "none")

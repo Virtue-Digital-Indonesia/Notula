@@ -13,12 +13,41 @@ import os
 import signal
 import subprocess
 import sys
+import time
 import webbrowser
 
 WINDOWS = sys.platform == "win32"
 MACOS = sys.platform == "darwin"
 
 APP_DIR_NAME = "Notula"          # %APPDATA%\Notula, %LOCALAPPDATA%\Notula
+
+
+# ---- time -----------------------------------------------------------------------
+
+def _awake_clock():
+    if MACOS and hasattr(time, "CLOCK_UPTIME_RAW"):
+        return lambda: time.clock_gettime(time.CLOCK_UPTIME_RAW)
+    if WINDOWS:
+        try:
+            import ctypes
+            query = ctypes.windll.kernel32.QueryUnbiasedInterruptTime
+            ticks = ctypes.c_ulonglong()
+            if query(ctypes.byref(ticks)):
+                def clock():
+                    t = ctypes.c_ulonglong()
+                    query(ctypes.byref(t))
+                    return t.value / 1e7            # 100 ns units
+                return clock
+        except (OSError, AttributeError):           # pragma: no cover
+            pass
+    return time.monotonic
+
+
+# Seconds, from a clock that stands still while the machine is asleep. Whether
+# time.monotonic() does that differs per platform and Python version, and a
+# recording that measures a gap with one that keeps running would fill a night
+# with the lid shut with eight hours of silence.
+awake_clock = _awake_clock()
 
 
 # ---- subprocesses -------------------------------------------------------------

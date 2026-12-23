@@ -352,6 +352,29 @@ Stored privately in `~/.config/notula/notula.json` (owner-only), or
   Toggle it off if you only want your mic. On Windows it follows the default
   playback device, so if you switch output mid-meeting, restart the recording.
 
+### When devices come and go
+
+A recording isn't tied to the device it started on:
+
+- **AirPods connect, disconnect, reconnect.** On *System default* the recording
+  follows macOS: to the AirPods when they connect, back to the built-in microphone
+  when they go. If you picked a microphone, it falls back only while that one is
+  away. You can also pick another one mid-recording.
+- **The lid closes.** The devices are closed before the Mac sleeps and reopened
+  when you're back. Time asleep is left out of the recording, like a pause. With an
+  external display the Mac stays awake, and so does the recording.
+- **Computer audio stops** because its display went away: it is started again.
+  *Stop Sharing* in the menu bar is respected, and stays stopped.
+
+A switch takes a second or two. That time is written as silence, so the two tracks
+stay in step and the transcript's timestamps stay right. The page says which
+microphone is in use and warns while there is none; after five minutes without any
+source at all, the recording is finished and saved.
+
+On Windows the microphone is reconnected too, but doesn't follow a change of
+default, and computer audio isn't reconnected. Neither has been tried on a real
+machine yet.
+
 Each source has its own **live waveform + level meter** and **Mute** button. The
 two are recorded to separate WAVs, mixed to `audio.flac` on stop, and then
 stored as FLAC themselves.
@@ -398,7 +421,9 @@ notula_win.py         Windows shell: WebView2 (pywebview) + Win32/tkinter servic
 assets/notula_ui.html Carbon UI (single file, both platforms)
 assets/fonts/         IBM Plex (base64, inlined at load)
 
-recorder.py           mic capture engine (sounddevice) + per-source levels/mute/mix
+track.py              one source's recording: outlives its device, reconnects, stays in step
+recorder.py           microphone (sounddevice): which one, and switching + the final mix
+coreaudio_mac.py      which microphones exist right now (PortAudio only knows at launch)
 sysaudio.py           computer audio — dispatches to the platform backend
   sysaudio_mac.py       ScreenCaptureKit
   sysaudio_win.py       WASAPI loopback (PyAudioWPatch)
@@ -427,7 +452,7 @@ tools/installer.iss   Inno Setup config (Notula-Setup-2.0.0-beta1.exe)
 tools/build_windows.ps1  build the .exe + installer in one command
 tools/setup_windows.ps1  fetch ffmpeg / whisper.cpp / models on Windows
 docs/windows.md       Windows setup, packaging, and what's still untested
-tests/run_all.py      the suites — resampler, appcore, cloud engine, Windows shell threading
+tests/run_all.py      the suites — resampler, capture, appcore, cloud engine, Windows shell threading
 ```
 
 ## Tests

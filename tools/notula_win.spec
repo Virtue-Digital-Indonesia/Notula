@@ -41,6 +41,7 @@ hiddenimports = [
     # our own modules — imported dynamically or only on this platform, so
     # PyInstaller's static analysis doesn't always see them
     "appcore", "config", "library", "recorder", "pipeline", "cloud", "dsp", "osutil",
+    "track", "coreaudio_mac",      # the latter is inert here, but recorder imports it
     "toolpaths", "live", "permissions", "permissions_win",
     "sysaudio", "sysaudio_win", "pyaudiowpatch",
     # tkinter powers the confirm / alert / token dialogs

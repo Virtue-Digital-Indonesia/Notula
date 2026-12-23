@@ -32,6 +32,8 @@ except ImportError:                                    # pragma: no cover
     NSRunLoopCommonModes = "kCFRunLoopCommonModes"
 from AppKit import (
     NSApplication, NSWindow, NSMenu, NSMenuItem, NSColor, NSAlert, NSSecureTextField,
+    NSWorkspace, NSWorkspaceWillSleepNotification, NSWorkspaceDidWakeNotification,
+    NSWorkspaceScreensDidWakeNotification,
     NSOpenPanel, NSPasteboard, NSPasteboardTypeString, NSPasteboardTypeFileURL,
     NSDragOperationCopy, NSDragOperationNone,
     NSApplicationActivationPolicyRegular, NSBackingStoreBuffered,
@@ -215,6 +217,12 @@ class Bridge(NSObject):
     def userContentController_didReceiveScriptMessage_(self, ucc, message):
         self.core.dispatch(message.body())
 
+    def macWillSleep_(self, note):                        # NSWorkspace
+        self.core.on_sleep()
+
+    def macDidWake_(self, note):
+        self.core.on_wake()
+
     def windowWillClose_(self, note):                     # NSWindowDelegate
         self.teardown()
         AppHelper.stopEventLoop()
@@ -230,10 +238,23 @@ class Bridge(NSObject):
             0.1, self._ticker, b"fire:", None, True)
         NSRunLoop.currentRunLoop().addTimer_forMode_(self._nstimer, NSRunLoopCommonModes)
 
+    @objc.python_method
+    def watch_sleep(self):
+        # Closing the lid sleeps the Mac. macOS then wakes it in the dark every few
+        # minutes to fetch mail, without posting DidWake, so a recording stays
+        # closed until somebody is really back. The screen waking counts too: it
+        # is the one that comes when the machine never fully slept.
+        nc = NSWorkspace.sharedWorkspace().notificationCenter()
+        for sel, name in ((b"macWillSleep:", NSWorkspaceWillSleepNotification),
+                          (b"macDidWake:", NSWorkspaceDidWakeNotification),
+                          (b"macDidWake:", NSWorkspaceScreensDidWakeNotification)):
+            nc.addObserver_selector_name_object_(self, sel, name, None)
+
     # ---- teardown ----
 
     @objc.python_method
     def teardown(self):
+        NSWorkspace.sharedWorkspace().notificationCenter().removeObserver_(self)
         if self._nstimer is not None:
             self._nstimer.invalidate()
             self._nstimer = None
@@ -393,6 +414,7 @@ def main():
 
     web.loadHTMLString_baseURL_(load_html(), None)
     bridge.start_timer()
+    bridge.watch_sleep()
     win.center()
     win.makeKeyAndOrderFront_(None)
     app.activateIgnoringOtherApps_(True)

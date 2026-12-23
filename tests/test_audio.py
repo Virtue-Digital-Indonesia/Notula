@@ -167,7 +167,7 @@ check("the cloud engine finds the same pauses in a FLAC",
 
 def engine(folder, kinds):
     os.makedirs(folder, exist_ok=True)
-    rec = recorder.RecordingEngine([{"kind": k, "index": 0} for k in kinds], folder)
+    rec = recorder.RecordingEngine([{"kind": k} for k in kinds], folder)
     for i, s in enumerate(rec.sources):
         write_wav(s.wav_path, seed=i)
         s.frames = 1
